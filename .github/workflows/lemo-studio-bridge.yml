@@ -1,0 +1,104 @@
+name: Lemo Studio Bridge Binary
+
+on:
+  push:
+    paths:
+      - "tools/lemo-studio-bridge/**"
+      - ".github/workflows/lemo-studio-bridge.yml"
+  pull_request:
+    paths:
+      - "tools/lemo-studio-bridge/**"
+      - ".github/workflows/lemo-studio-bridge.yml"
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Optional GitHub Release tag (e.g. lemo-bridge-v0.1.0); leave blank to upload Actions Artifact only"
+        required: false
+        default: ""
+        type: string
+
+concurrency:
+  group: lemo-studio-bridge-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' }}
+
+jobs:
+  test-and-build:
+    name: Test & Build Static Binaries
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: tools/lemo-studio-bridge
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+          cache: false
+
+      - name: Verify zero third-party dependencies
+        run: |
+          if grep -qE '^\s*require\b' go.mod; then
+            echo "ERROR: tools/lemo-studio-bridge/go.mod must remain zero-dependency"
+            exit 1
+          fi
+
+      - name: Vet and test
+        run: |
+          go vet ./...
+          go test -race -v ./...
+
+      - name: Build static Linux binaries (amd64 & arm64)
+        run: |
+          mkdir -p dist
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" \
+            -o dist/lemo-studio-bridge-linux-amd64 ./cmd/lemo-studio-bridge
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" \
+            -o dist/lemo-studio-bridge-linux-arm64 ./cmd/lemo-studio-bridge
+          (cd dist && sha256sum lemo-studio-bridge-linux-amd64 lemo-studio-bridge-linux-arm64 > SHA256SUMS)
+          ls -lh dist/
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: lemo-studio-bridge-binaries
+          path: tools/lemo-studio-bridge/dist/*
+          retention-days: 30
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: test-and-build
+    if: github.event_name == 'workflow_dispatch' && inputs.release_tag != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download built binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: lemo-studio-bridge-binaries
+          path: dist
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.release_tag }}
+        run: |
+          if ! [[ "$TAG" =~ ^lemo-bridge-v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z]+)?$ ]]; then
+            echo "ERROR: release_tag must match lemo-bridge-vX.Y.Z (got: $TAG)"
+            exit 1
+          fi
+          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber --repo "${{ github.repository }}"
+          else
+            gh release create "$TAG" dist/* \
+              --repo "${{ github.repository }}" \
+              --target "${{ github.sha }}" \
+              --title "Lemo Studio Bridge $TAG" \
+              --notes "Zero-dependency static Go binaries for \`tools/lemo-studio-bridge\` (linux/amd64 & linux/arm64)."
+          fi

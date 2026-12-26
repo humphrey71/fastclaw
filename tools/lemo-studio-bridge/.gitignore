@@ -1,0 +1,6 @@
+.env
+pricing.json
+data/
+dist/
+lemo-studio-bridge
+lemo-studio-bridge-*
