@@ -252,6 +252,8 @@ export interface ConfigResponse {
     boxliteUrl?: string;
     boxliteKey?: string;
     boxlitePrefix?: string;
+    idleTTLSec?: number;
+    timeoutSec?: number;
   };
   prefs?: {
     timezone?: string;

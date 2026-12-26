@@ -210,6 +210,7 @@ type SandboxCfg struct {
 	BoxlitePrefix string `json:"boxlitePrefix,omitempty"`
 	Network       string `json:"network,omitempty"`
 	IdleTTLSec    int    `json:"idleTTLSec,omitempty"`
+	TimeoutSec    int    `json:"timeoutSec,omitempty"`
 }
 
 // GatewayAuth is now a thin shell — the authoritative auth state lives in

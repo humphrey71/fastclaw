@@ -37,6 +37,8 @@ export default function RuntimeSettingsPage() {
   const [sandboxBoxliteImage, setSandboxBoxliteImage] = useState("");
   const [sandboxBoxliteKey, setSandboxBoxliteKey] = useState("");
   const [sandboxBoxliteURL, setSandboxBoxliteURL] = useState("");
+  const [sandboxIdleTTLSec, setSandboxIdleTTLSec] = useState("");
+  const [sandboxTimeoutSec, setSandboxTimeoutSec] = useState("");
   const [defaultTimezone, setDefaultTimezone] = useState("");
 
   useEffect(() => {
@@ -74,6 +76,12 @@ export default function RuntimeSettingsPage() {
           setSandboxE2BKey(cfg.sandbox?.e2bKey || "");
           setSandboxBoxliteKey(cfg.sandbox?.boxliteKey || "");
           setSandboxBoxliteURL(cfg.sandbox?.boxliteUrl || "");
+          setSandboxIdleTTLSec(
+            cfg.sandbox?.idleTTLSec ? String(cfg.sandbox.idleTTLSec) : "",
+          );
+          setSandboxTimeoutSec(
+            cfg.sandbox?.timeoutSec ? String(cfg.sandbox.timeoutSec) : "",
+          );
           setDefaultTimezone(cfg.prefs?.timezone || "");
         })
         .catch(() => {})
@@ -117,6 +125,8 @@ export default function RuntimeSettingsPage() {
           e2bKey: sandboxE2BKey || undefined,
           boxliteKey: sandboxBoxliteKey || undefined,
           boxliteUrl: sandboxBoxliteURL,
+          idleTTLSec: sandboxIdleTTLSec.trim() ? Math.max(0, parseInt(sandboxIdleTTLSec, 10) || 0) : 0,
+          timeoutSec: sandboxTimeoutSec.trim() ? Math.max(0, parseInt(sandboxTimeoutSec, 10) || 0) : 0,
         },
       }, "system");
       if (result?.ok === false) {
@@ -323,6 +333,42 @@ export default function RuntimeSettingsPage() {
                     placeholder="thinkany/fastclaw-sandbox:20261112"
                     className="font-mono text-sm"
                   />
+                </div>
+              )}
+              <div className="space-y-2">
+                <Label>{tr("Idle eviction TTL (seconds)", "空闲回收时间（秒）")}</Label>
+                <Input
+                  type="number"
+                  min={0}
+                  value={sandboxIdleTTLSec}
+                  onChange={(e) => setSandboxIdleTTLSec(e.target.value)}
+                  placeholder="600"
+                  className="font-mono text-sm"
+                />
+                <p className="text-xs text-muted-foreground">
+                  {tr(
+                    "Destroy idle sandboxes after this many seconds. Leave empty for default (600s / 10m).",
+                    "沙盒空闲超过该秒数后自动回收。留空默认 600 秒（10 分钟）。",
+                  )}
+                </p>
+              </div>
+              {sandboxBackend !== "docker" && (
+                <div className="space-y-2">
+                  <Label>{tr("Max sandbox lifetime (seconds)", "单次最大存活时间（秒）")}</Label>
+                  <Input
+                    type="number"
+                    min={0}
+                    value={sandboxTimeoutSec}
+                    onChange={(e) => setSandboxTimeoutSec(e.target.value)}
+                    placeholder="1800"
+                    className="font-mono text-sm"
+                  />
+                  <p className="text-xs text-muted-foreground">
+                    {tr(
+                      "Maximum lifetime for a single cloud sandbox (E2B Hobby max: 3600s, Pro max: 86400s). Leave empty for default (1800s / 30m).",
+                      "单个云沙盒的最长连续运行时间（E2B Hobby 上限 3600 秒，Pro 上限 86400 秒）。留空默认 1800 秒（30 分钟）。",
+                    )}
+                  </p>
                 </div>
               )}
             </div>

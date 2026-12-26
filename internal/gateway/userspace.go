@@ -104,6 +104,10 @@ func buildSystemSandboxPool(cfg config.SandboxCfg, ws workspace.Store) sandbox.E
 	}
 	var inner sandbox.ExecutorPool
 	home, _ := config.HomeDir()
+	timeout := time.Duration(cfg.TimeoutSec) * time.Second
+	if timeout <= 0 {
+		timeout = 30 * time.Minute
+	}
 	// Prefer the per-backend image field (DockerImage / E2BTemplate /
 	// BoxliteSnapshot); fall back to the legacy shared Image slot for
 	// configs predating the split.
@@ -120,9 +124,9 @@ func buildSystemSandboxPool(cfg config.SandboxCfg, ws workspace.Store) sandbox.E
 		if template == "" {
 			template = "base"
 		}
-		inner = sandbox.NewE2BExecutorPool(apiKey, template, home, 30*time.Minute)
+		inner = sandbox.NewE2BExecutorPool(apiKey, template, home, timeout)
 		slog.Info("system sandbox executor pool created",
-			"backend", "e2b", "template", template)
+			"backend", "e2b", "template", template, "timeout", timeout)
 	case "boxlite":
 		secret := cfg.BoxliteKey
 		if secret == "" {
@@ -138,10 +142,10 @@ func buildSystemSandboxPool(cfg config.SandboxCfg, ws workspace.Store) sandbox.E
 			secret,
 			snapshot,
 			home,
-			30*time.Minute,
+			timeout,
 		)
 		slog.Info("system sandbox executor pool created",
-			"backend", "boxlite", "image", snapshot, "url", cfg.BoxliteURL)
+			"backend", "boxlite", "image", snapshot, "url", cfg.BoxliteURL, "timeout", timeout)
 	default:
 		image := cfg.DockerImage
 		if image == "" {

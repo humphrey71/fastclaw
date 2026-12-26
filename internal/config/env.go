@@ -58,6 +58,8 @@ type EnvSandbox struct {
 	BoxliteURL    string // FASTCLAW_SANDBOX_BOXLITE_URL — full base URL e.g. https://api.boxlite.ai/v1
 	BoxliteKey    string // BOXLITE_API_KEY — apikey sent as Authorization: Bearer
 	BoxlitePrefix string // FASTCLAW_SANDBOX_BOXLITE_PREFIX — path prefix for self-hosted servers; empty for BoxLite Cloud
+	IdleTTLSec    int    // FASTCLAW_SANDBOX_IDLE_TTL_SEC — idle eviction TTL in seconds (default 600)
+	TimeoutSec    int    // FASTCLAW_SANDBOX_TIMEOUT_SEC — max single-sandbox lifetime in seconds for E2B/BoxLite (default 1800)
 }
 
 type EnvLog struct {
@@ -139,6 +141,16 @@ func LoadEnv() *EnvConfig {
 	}
 	if v := os.Getenv("FASTCLAW_SANDBOX_BOXLITE_PREFIX"); v != "" {
 		cfg.Sandbox.BoxlitePrefix = v
+	}
+	if v := os.Getenv("FASTCLAW_SANDBOX_IDLE_TTL_SEC"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			cfg.Sandbox.IdleTTLSec = n
+		}
+	}
+	if v := os.Getenv("FASTCLAW_SANDBOX_TIMEOUT_SEC"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			cfg.Sandbox.TimeoutSec = n
+		}
 	}
 
 	cfg.Connany.URL = os.Getenv("FASTCLAW_CONNANY_URL")
@@ -279,6 +291,12 @@ func (e *EnvConfig) ApplyToConfig(cfg *Config) {
 		if e.Sandbox.BoxlitePrefix != "" {
 			cfg.Sandbox.BoxlitePrefix = e.Sandbox.BoxlitePrefix
 		}
+	}
+	if e.Sandbox.IdleTTLSec > 0 {
+		cfg.Sandbox.IdleTTLSec = e.Sandbox.IdleTTLSec
+	}
+	if e.Sandbox.TimeoutSec > 0 {
+		cfg.Sandbox.TimeoutSec = e.Sandbox.TimeoutSec
 	}
 	applyObjectStoreEnv(cfg)
 }
