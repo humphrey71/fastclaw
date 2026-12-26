@@ -1,6 +1,7 @@
 .env
+!.env.example
 pricing.json
-data/
-dist/
-lemo-studio-bridge
-lemo-studio-bridge-*
+/data/
+/dist/
+/lemo-studio-bridge
+/lemo-studio-bridge-*
