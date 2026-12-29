@@ -2,6 +2,7 @@ package sandbox
 
 import (
 	"archive/tar"
+	"bufio"
 	"bytes"
 	"compress/gzip"
 	"context"
@@ -17,6 +18,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -37,6 +39,7 @@ type E2BExecutor struct {
 	sandboxID   string
 	accessToken string
 	client      *http.Client
+	envdBaseURL string        // optional override for tests; empty uses https://49983-<id>.e2b.app
 	template    string        // remembered for recreate() so the new sandbox uses the same template
 	timeout     time.Duration // remembered for recreate()
 	// hydrate sources — set by the pool after creation so recreate()
@@ -51,6 +54,23 @@ type E2BExecutor struct {
 	// finishes (nil = none running). Browser commands wait for it so
 	// they attach to the warmed daemon instead of racing to spawn one.
 	browserWarm chan struct{}
+	// syncMu serializes workspace syncs on this sandbox and guards
+	// syncedFiles, which tracks the (size, mtime) baseline already
+	// mirrored to workspace.Store so post-exec sync only pulls files
+	// that actually changed.
+	syncMu      sync.Mutex
+	syncedFiles map[string]syncedFileMeta
+}
+
+type syncedFileMeta struct {
+	size  int64
+	mtime string
+}
+
+type e2bWorkspaceFile struct {
+	relPath string
+	size    int64
+	mtime   string
 }
 
 func newE2BExecutor(ctx context.Context, apiKey, template string, timeout time.Duration) (*E2BExecutor, error) {
@@ -124,6 +144,9 @@ func newE2BExecutor(ctx context.Context, apiKey, template string, timeout time.D
 }
 
 func (e *E2BExecutor) envdURL() string {
+	if e.envdBaseURL != "" {
+		return strings.TrimRight(e.envdBaseURL, "/")
+	}
 	return fmt.Sprintf("https://%s-%s.e2b.app", e2bEnvdPort, e.sandboxID)
 }
 
@@ -140,6 +163,9 @@ func (e *E2BExecutor) recreate(ctx context.Context) error {
 	}
 	e.sandboxID = newEx.sandboxID
 	e.accessToken = newEx.accessToken
+	e.syncMu.Lock()
+	e.syncedFiles = nil
+	e.syncMu.Unlock()
 	// Hydrate is mandatory for the same reason it is in Get() — it's
 	// the only step that makes /workspace writable to the exec user.
 	// If we just warn-log a failure here, the recreated sandbox is
@@ -189,7 +215,11 @@ func (e *E2BExecutor) SetHydrationSources(skillDirs []string, ws workspace.Store
 // entirely so the script stays small and constant-sized regardless of
 // bundle size.
 func (e *E2BExecutor) Hydrate(ctx context.Context) error {
-	bundle := newTarBundle()
+	bundle, err := newFileTarBundle()
+	if err != nil {
+		return fmt.Errorf("create hydrate bundle: %w", err)
+	}
+	defer bundle.remove()
 
 	skillCount := 0
 	skillFileCount := 0
@@ -235,20 +265,19 @@ func (e *E2BExecutor) Hydrate(ctx context.Context) error {
 			slog.Warn("e2b hydrate: workspace list", "agent", e.agentID, "project", e.projectID, "session", e.sessionID, "error", err)
 		} else {
 			for _, obj := range objs {
+				rel, ok := cleanWorkspaceRelPath(obj.Path)
+				if !ok || shouldSkipWorkspaceSyncPath(rel) {
+					continue
+				}
 				rc, err := e.workspace.Get(ctx, e.agentID, listProject, listSession, obj.Path)
 				if err != nil {
 					slog.Warn("e2b hydrate: workspace get", "path", obj.Path, "error", err)
 					continue
 				}
-				data, rerr := io.ReadAll(rc)
+				addErr := bundle.addReader("workspace/"+rel, rc, obj.Size, 0o644, obj.ModTime)
 				rc.Close()
-				if rerr != nil {
-					slog.Warn("e2b hydrate: workspace read", "path", obj.Path, "error", rerr)
-					continue
-				}
-				rel := strings.TrimPrefix(obj.Path, "/")
-				if err := bundle.addBytes("workspace/"+rel, data, 0o644, obj.ModTime); err != nil {
-					slog.Warn("e2b hydrate: workspace tar", "path", obj.Path, "error", err)
+				if addErr != nil {
+					slog.Warn("e2b hydrate: workspace tar", "path", obj.Path, "error", addErr)
 					continue
 				}
 				workspaceCount++
@@ -256,7 +285,8 @@ func (e *E2BExecutor) Hydrate(ctx context.Context) error {
 		}
 	}
 
-	if err := bundle.close(); err != nil {
+	tarBytes, err := bundle.close()
+	if err != nil {
 		return fmt.Errorf("close tar: %w", err)
 	}
 
@@ -274,18 +304,18 @@ func (e *E2BExecutor) Hydrate(ctx context.Context) error {
 	//   e2b's published Dockerfile; custom templates that strip sudo
 	//   either need to keep it or pre-create /skills + /workspace
 	//   chowned to user.
-	// - The bundle (when any files exist) is now uploaded via the
-	//   /files endpoint BEFORE this exec runs — see uploadBytes above
+	// - The bundle (when any files exist) is streamed from disk via the
+	//   /files endpoint BEFORE this exec runs — see uploadFile below
 	//   and the size-related comment on Hydrate itself. The script
 	//   below only ever references /tmp/fc-hydrate.tar.gz as a path,
-	//   so the bash -c arg stays small regardless of how large the
-	//   bundle gets.
+	//   so the bash -c arg stays small and host memory stays constant
+	//   regardless of how large the workspace gets.
 	// - chown after extract: tar-as-root lands files root-owned, so
 	//   re-chown after extract; agent's subsequent writes run as user.
 	if bundle.fileCount > 0 {
 		// Upload as `user`-owned to /tmp; tar still runs under sudo so
 		// it can land /skills/* and /workspace/* at the filesystem root.
-		if err := e.uploadBytes(ctx, "/tmp/fc-hydrate.tar.gz", bundle.gz.Bytes()); err != nil {
+		if err := e.uploadFile(ctx, "/tmp/fc-hydrate.tar.gz", bundle.path); err != nil {
 			return fmt.Errorf("hydrate upload tar: %w", err)
 		}
 	}
@@ -302,42 +332,62 @@ func (e *E2BExecutor) Hydrate(ctx context.Context) error {
 		)
 	}
 	cmd := strings.Join(cmdParts, "; ")
-	out, err := e.execOnce(ctx, cmd, 60*time.Second)
+	out, err := e.execOnce(ctx, cmd, 2*time.Minute)
 	if err != nil {
 		slog.Warn("e2b hydrate extract failed", "sandboxID", e.sandboxID, "error", err, "out", out)
 		return fmt.Errorf("hydrate sandbox dirs: %w (output: %s)", err, out)
+	}
+	if workspaceCount > 0 {
+		e.seedSyncedFiles(ctx)
+	} else {
+		e.syncMu.Lock()
+		e.syncedFiles = make(map[string]syncedFileMeta)
+		e.syncMu.Unlock()
 	}
 	slog.Info("e2b sandbox hydrated",
 		"sandboxID", e.sandboxID,
 		"skills", skillCount,
 		"skillFiles", skillFileCount,
 		"workspaceFiles", workspaceCount,
-		"tarBytes", bundle.gz.Len())
+		"tarBytes", tarBytes)
 	return nil
 }
 
-// tarBundle is a small helper around archive/tar + gzip so the Hydrate
-// path doesn't have to repeat the writer-close dance. All paths in the
-// bundle are sandbox-relative (no leading slash); callers pick the
-// extraction root.
-type tarBundle struct {
-	gz        bytes.Buffer
+// fileTarBundle streams tar+gzip entries directly to a temporary file on
+// disk so hydrating large workspaces (hundreds of MB of rendered media)
+// uses constant host memory instead of buffering the whole archive in RAM.
+type fileTarBundle struct {
+	path      string
+	f         *os.File
 	gw        *gzip.Writer
 	tw        *tar.Writer
 	fileCount int
+	closed    bool
 }
 
-func newTarBundle() *tarBundle {
-	b := &tarBundle{}
-	b.gw = gzip.NewWriter(&b.gz)
-	b.tw = tar.NewWriter(b.gw)
-	return b
+func newFileTarBundle() (*fileTarBundle, error) {
+	f, err := os.CreateTemp("", "fc-bundle-*.tar.gz")
+	if err != nil {
+		return nil, err
+	}
+	gw, err := gzip.NewWriterLevel(f, gzip.BestSpeed)
+	if err != nil {
+		f.Close()
+		os.Remove(f.Name())
+		return nil, err
+	}
+	return &fileTarBundle{
+		path: f.Name(),
+		f:    f,
+		gw:   gw,
+		tw:   tar.NewWriter(gw),
+	}, nil
 }
 
 // addBytes adds an in-memory file to the bundle. tar -xz auto-creates
 // parent dirs from the entry path, so we don't need explicit dir
 // entries — verified by a roundtrip test on the host.
-func (b *tarBundle) addBytes(name string, data []byte, mode int64, modTime time.Time) error {
+func (b *fileTarBundle) addBytes(name string, data []byte, mode int64, modTime time.Time) error {
 	if modTime.IsZero() {
 		modTime = time.Now()
 	}
@@ -357,10 +407,107 @@ func (b *tarBundle) addBytes(name string, data []byte, mode int64, modTime time.
 	return nil
 }
 
+// addFile streams an on-disk regular file directly into the tar writer.
+func (b *fileTarBundle) addFile(name, localPath string, info os.FileInfo) error {
+	f, err := os.Open(localPath)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		st = info
+	}
+	modTime := st.ModTime()
+	if modTime.IsZero() {
+		modTime = time.Now()
+	}
+	if err := b.tw.WriteHeader(&tar.Header{
+		Name:     strings.TrimPrefix(name, "/"),
+		Mode:     int64(st.Mode().Perm()),
+		Size:     st.Size(),
+		Typeflag: tar.TypeReg,
+		ModTime:  modTime,
+	}); err != nil {
+		return err
+	}
+	if _, err := io.Copy(b.tw, f); err != nil {
+		return err
+	}
+	b.fileCount++
+	return nil
+}
+
+// addReader streams a workspace object into the bundle without holding large
+// blobs in memory. LocalFS readers (*os.File) stream directly with exact size
+// from Stat(); small remote objects (<= 1 MiB) buffer in RAM; larger remote
+// objects spool briefly through a temp file so tar.Header.Size is always exact.
+func (b *fileTarBundle) addReader(name string, r io.Reader, knownSize int64, mode int64, modTime time.Time) error {
+	if modTime.IsZero() {
+		modTime = time.Now()
+	}
+	if statter, ok := r.(interface{ Stat() (os.FileInfo, error) }); ok {
+		if st, err := statter.Stat(); err == nil {
+			if err := b.tw.WriteHeader(&tar.Header{
+				Name:     strings.TrimPrefix(name, "/"),
+				Mode:     mode,
+				Size:     st.Size(),
+				Typeflag: tar.TypeReg,
+				ModTime:  modTime,
+			}); err != nil {
+				return err
+			}
+			if _, err := io.Copy(b.tw, r); err != nil {
+				return err
+			}
+			b.fileCount++
+			return nil
+		}
+	}
+	const smallCutoff = 1 << 20 // 1 MiB
+	if knownSize >= 0 && knownSize <= smallCutoff {
+		data, err := io.ReadAll(r)
+		if err != nil {
+			return err
+		}
+		return b.addBytes(name, data, mode, modTime)
+	}
+	tmp, err := os.CreateTemp("", "fc-hydrate-obj-*")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	defer func() {
+		tmp.Close()
+		os.Remove(tmpPath)
+	}()
+	n, err := io.Copy(tmp, r)
+	if err != nil {
+		return err
+	}
+	if _, err := tmp.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
+	if err := b.tw.WriteHeader(&tar.Header{
+		Name:     strings.TrimPrefix(name, "/"),
+		Mode:     mode,
+		Size:     n,
+		Typeflag: tar.TypeReg,
+		ModTime:  modTime,
+	}); err != nil {
+		return err
+	}
+	if _, err := io.Copy(b.tw, tmp); err != nil {
+		return err
+	}
+	b.fileCount++
+	return nil
+}
+
 // addLocalDir walks a host directory and adds every regular file under
 // it to the bundle, rooted at sandboxPrefix. Symlinks / sockets / etc.
 // are skipped — a skill bundle should be plain files.
-func (b *tarBundle) addLocalDir(localRoot, sandboxPrefix string) (int, error) {
+func (b *fileTarBundle) addLocalDir(localRoot, sandboxPrefix string) (int, error) {
 	count := 0
 	err := filepath.Walk(localRoot, func(p string, info os.FileInfo, err error) error {
 		if err != nil {
@@ -383,12 +530,8 @@ func (b *tarBundle) addLocalDir(localRoot, sandboxPrefix string) (int, error) {
 		if rel == "SKILL.md" {
 			return nil
 		}
-		data, err := os.ReadFile(p)
-		if err != nil {
-			return err
-		}
 		name := sandboxPrefix + "/" + filepath.ToSlash(rel)
-		if err := b.addBytes(name, data, int64(info.Mode().Perm()), info.ModTime()); err != nil {
+		if err := b.addFile(name, p, info); err != nil {
 			return err
 		}
 		count++
@@ -397,11 +540,44 @@ func (b *tarBundle) addLocalDir(localRoot, sandboxPrefix string) (int, error) {
 	return count, err
 }
 
-func (b *tarBundle) close() error {
-	if err := b.tw.Close(); err != nil {
-		return err
+func (b *fileTarBundle) close() (int64, error) {
+	if b.closed {
+		st, err := os.Stat(b.path)
+		if err != nil {
+			return 0, err
+		}
+		return st.Size(), nil
 	}
-	return b.gw.Close()
+	b.closed = true
+	if err := b.tw.Close(); err != nil {
+		b.gw.Close()
+		b.f.Close()
+		return 0, err
+	}
+	if err := b.gw.Close(); err != nil {
+		b.f.Close()
+		return 0, err
+	}
+	if err := b.f.Close(); err != nil {
+		return 0, err
+	}
+	st, err := os.Stat(b.path)
+	if err != nil {
+		return 0, err
+	}
+	return st.Size(), nil
+}
+
+func (b *fileTarBundle) remove() {
+	if !b.closed {
+		b.closed = true
+		_ = b.tw.Close()
+		_ = b.gw.Close()
+		_ = b.f.Close()
+	}
+	if b.path != "" {
+		_ = os.Remove(b.path)
+	}
 }
 
 // isSandboxGone checks if the error indicates the sandbox was destroyed.
@@ -419,27 +595,88 @@ func connectEnvelope(payload []byte) []byte {
 	return buf
 }
 
-// parseConnectStream reads Connect protocol streaming response.
-// Each frame: [1 byte flags][4 bytes length][payload]
-func parseConnectStream(data []byte) []json.RawMessage {
-	var messages []json.RawMessage
-	for len(data) >= 5 {
-		flags := data[0]
-		length := binary.BigEndian.Uint32(data[1:5])
-		data = data[5:]
-		if uint32(len(data)) < length {
+// readConnectStream decodes Connect protocol streaming frames directly from r
+// one frame at a time, avoiding buffering the entire raw HTTP response body
+// in memory alongside the decoded stdout/stderr.
+// Each frame: [1 byte flags][4 bytes big-endian length][payload]
+func readConnectStream(r io.Reader) (stdoutStr, stderrStr string, exitCode int, exited bool, frames int, bodyBytes int64, err error) {
+	br := bufio.NewReaderSize(r, 32*1024)
+	var hdr [5]byte
+	var frameBuf []byte
+	var stdout, stderr strings.Builder
+
+	for {
+		_, rerr := io.ReadFull(br, hdr[:])
+		if rerr == io.EOF {
 			break
 		}
-		payload := data[:length]
-		data = data[length:]
+		if rerr != nil {
+			return stdout.String(), stderr.String(), exitCode, exited, frames, bodyBytes, rerr
+		}
+		flags := hdr[0]
+		length := binary.BigEndian.Uint32(hdr[1:5])
+		const maxConnectFrameBytes = 64 << 20 // 64 MiB safety cap per single frame
+		if length > maxConnectFrameBytes {
+			return stdout.String(), stderr.String(), exitCode, exited, frames, bodyBytes, fmt.Errorf("connect frame too large: %d bytes", length)
+		}
+		bodyBytes += 5 + int64(length)
+
+		if int(length) > cap(frameBuf) {
+			frameBuf = make([]byte, length)
+		} else {
+			frameBuf = frameBuf[:length]
+		}
+		if length > 0 {
+			if _, rerr := io.ReadFull(br, frameBuf); rerr != nil {
+				return stdout.String(), stderr.String(), exitCode, exited, frames, bodyBytes, rerr
+			}
+		}
 
 		// flags & 0x02 = end_stream (trailer), skip it
 		if flags&0x02 != 0 {
 			continue
 		}
-		messages = append(messages, json.RawMessage(payload))
+		frames++
+
+		var msg struct {
+			Event struct {
+				Start *struct {
+					Pid int `json:"pid"`
+				} `json:"start,omitempty"`
+				Data *struct {
+					Stdout string `json:"stdout,omitempty"` // base64 encoded
+					Stderr string `json:"stderr,omitempty"` // base64 encoded
+				} `json:"data,omitempty"`
+				End *struct {
+					Exited bool   `json:"exited"`
+					Status string `json:"status"` // "exit status 0"
+				} `json:"end,omitempty"`
+			} `json:"event"`
+		}
+		if json.Unmarshal(frameBuf, &msg) != nil {
+			continue
+		}
+		if msg.Event.Data != nil {
+			if msg.Event.Data.Stdout != "" {
+				if decoded, derr := base64.StdEncoding.DecodeString(msg.Event.Data.Stdout); derr == nil {
+					stdout.Write(decoded)
+				}
+			}
+			if msg.Event.Data.Stderr != "" {
+				if decoded, derr := base64.StdEncoding.DecodeString(msg.Event.Data.Stderr); derr == nil {
+					stderr.Write(decoded)
+				}
+			}
+		}
+		if msg.Event.End != nil {
+			exited = msg.Event.End.Exited
+			if strings.HasPrefix(msg.Event.End.Status, "exit status ") {
+				fmt.Sscanf(msg.Event.End.Status, "exit status %d", &exitCode)
+			}
+		}
 	}
-	return messages
+
+	return stdout.String(), stderr.String(), exitCode, exited, frames, bodyBytes, nil
 }
 
 func (e *E2BExecutor) Exec(ctx context.Context, command string, timeout time.Duration) (string, error) {
@@ -508,80 +745,28 @@ func (e *E2BExecutor) execOnce(ctx context.Context, command string, timeout time
 	}
 	defer resp.Body.Close()
 
-	// Don't drop ReadAll's error — when the connection is severed
-	// mid-stream (e.g. our deadline hit before the process finished
-	// streaming back its output), this is the only signal we have that
-	// the bytes we got are incomplete. Previously we silently kept the
-	// partial body, the parser saw zero complete frames, and the tool
-	// returned empty stdout — exactly the symptom we just hit with
-	// long-running exec calls.
-	body, readErr := io.ReadAll(resp.Body)
-	if readErr != nil {
-		return string(body), fmt.Errorf("e2b exec body read: %w (got %d bytes)", readErr, len(body))
-	}
-
 	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 		return "", fmt.Errorf("e2b exec HTTP %d: %s", resp.StatusCode, string(body))
 	}
 
-	// Parse Connect streaming response frames
-	frames := parseConnectStream(body)
-
-	var stdout, stderr strings.Builder
-	exitCode := 0
-	exited := false
-
-	for _, frame := range frames {
-		// E2B response format: {"event":{"data":{"stdout":"base64..."}}}
-		var msg struct {
-			Event struct {
-				Start *struct {
-					Pid int `json:"pid"`
-				} `json:"start,omitempty"`
-				Data *struct {
-					Stdout string `json:"stdout,omitempty"` // base64 encoded
-					Stderr string `json:"stderr,omitempty"` // base64 encoded
-				} `json:"data,omitempty"`
-				End *struct {
-					Exited bool   `json:"exited"`
-					Status string `json:"status"` // "exit status 0"
-				} `json:"end,omitempty"`
-			} `json:"event"`
-		}
-		if json.Unmarshal(frame, &msg) != nil {
-			continue
-		}
-		if msg.Event.Data != nil {
-			if msg.Event.Data.Stdout != "" {
-				if decoded, err := base64.StdEncoding.DecodeString(msg.Event.Data.Stdout); err == nil {
-					stdout.Write(decoded)
-				}
-			}
-			if msg.Event.Data.Stderr != "" {
-				if decoded, err := base64.StdEncoding.DecodeString(msg.Event.Data.Stderr); err == nil {
-					stderr.Write(decoded)
-				}
-			}
-		}
-		if msg.Event.End != nil {
-			exited = msg.Event.End.Exited
-			// Parse "exit status N" to get exit code
-			if strings.HasPrefix(msg.Event.End.Status, "exit status ") {
-				fmt.Sscanf(msg.Event.End.Status, "exit status %d", &exitCode)
-			}
-		}
-	}
-
-	output := stdout.String()
-	if stderr.Len() > 0 {
+	// Stream-parse Connect protocol frames without buffering the entire
+	// raw response body in memory. Any mid-stream read error (deadline
+	// exceeded, severed connection) is surfaced immediately.
+	stdoutStr, stderrStr, exitCode, exited, frames, bodyBytes, readErr := readConnectStream(resp.Body)
+	output := stdoutStr
+	if stderrStr != "" {
 		if output != "" {
 			output += "\n"
 		}
-		output += stderr.String()
+		output += stderrStr
 	}
 	output = strings.TrimSpace(output)
+	if readErr != nil {
+		return output, fmt.Errorf("e2b exec body read: %w (got %d bytes)", readErr, bodyBytes)
+	}
 
-	slog.Info("e2b exec completed", "sandboxID", e.sandboxID, "exitCode", exitCode, "exited", exited, "outputLen", len(output), "frames", len(frames), "bodyBytes", len(body))
+	slog.Info("e2b exec completed", "sandboxID", e.sandboxID, "exitCode", exitCode, "exited", exited, "outputLen", len(output), "frames", frames, "bodyBytes", bodyBytes)
 
 	// Reject a stream that didn't deliver a proper "End/exited=true" trailer.
 	// Why this matters: when the request payload pushes envd past some
@@ -596,7 +781,7 @@ func (e *E2BExecutor) execOnce(ctx context.Context, command string, timeout time
 		if output == "" {
 			output = "(no output — response stream truncated before exit-status trailer)"
 		}
-		return output, fmt.Errorf("e2b exec did not exit cleanly (frames=%d, bodyBytes=%d): %s", len(frames), len(body), output)
+		return output, fmt.Errorf("e2b exec did not exit cleanly (frames=%d, bodyBytes=%d): %s", frames, bodyBytes, output)
 	}
 
 	if exitCode != 0 {
@@ -661,13 +846,32 @@ func (e *E2BExecutor) writeFileOnce(ctx context.Context, filePath, content strin
 }
 
 // uploadBytes POSTs `data` to envd's /files multipart endpoint at
-// `sandboxPath`, owned by the `user` account exec runs as. Pulled out of
-// writeFileOnce so Hydrate can ship its tar bundle through the same
-// large-payload-safe path instead of inlining a base64 blob inside a
-// `bash -c` arg (the latter empirically truncates the Connect response
-// stream at ~80KB and leaves the sandbox half-hydrated; see the comment
-// on the Hydrate caller).
+// `sandboxPath`, owned by the `user` account exec runs as.
 func (e *E2BExecutor) uploadBytes(ctx context.Context, sandboxPath string, data []byte) error {
+	return e.uploadReader(ctx, sandboxPath, bytes.NewReader(data), int64(len(data)))
+}
+
+// uploadFile streams an on-disk file to envd's /files multipart endpoint
+// with an exact Content-Length and constant memory overhead.
+func (e *E2BExecutor) uploadFile(ctx context.Context, sandboxPath, localPath string) error {
+	f, err := os.Open(localPath)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	return e.uploadReader(ctx, sandboxPath, f, fi.Size())
+}
+
+// uploadReader streams `size` bytes from `r` as a multipart/form-data `file`
+// field to envd's POST /files endpoint without copying the payload into an
+// intermediate buffer. Computing the exact Content-Length from the multipart
+// header + file size + closing boundary keeps the wire format identical to a
+// buffered multipart upload while keeping RAM usage O(1).
+func (e *E2BExecutor) uploadReader(ctx context.Context, sandboxPath string, r io.Reader, size int64) error {
 	// E2B envd's POST /files expects multipart/form-data with a `file`
 	// field, NOT a raw octet-stream body. The earlier raw-body version
 	// returned 200 OK but silently dropped the upload, leaving the file
@@ -676,26 +880,24 @@ func (e *E2BExecutor) uploadBytes(ctx context.Context, sandboxPath string, data 
 	reqURL := fmt.Sprintf("%s/files?path=%s&username=user",
 		e.envdURL(), url.QueryEscape(sandboxPath))
 
-	// envd: the destination path comes from the `path` query param;
-	// the multipart `filename` is just metadata, so basename is fine.
-	var buf bytes.Buffer
-	mw := multipart.NewWriter(&buf)
-	fw, err := mw.CreateFormFile("file", path.Base(sandboxPath))
-	if err != nil {
+	var headBuf bytes.Buffer
+	mw := multipart.NewWriter(&headBuf)
+	if _, err := mw.CreateFormFile("file", path.Base(sandboxPath)); err != nil {
 		return err
 	}
-	if _, err := fw.Write(data); err != nil {
-		return err
-	}
-	if err := mw.Close(); err != nil {
-		return err
-	}
+	contentType := mw.FormDataContentType()
+	tail := []byte("\r\n--" + mw.Boundary() + "--\r\n")
 
-	req, err := http.NewRequestWithContext(ctx, "POST", reqURL, &buf)
+	uploadCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+	defer cancel()
+
+	body := io.MultiReader(bytes.NewReader(headBuf.Bytes()), io.LimitReader(r, size), bytes.NewReader(tail))
+	req, err := http.NewRequestWithContext(uploadCtx, "POST", reqURL, body)
 	if err != nil {
 		return err
 	}
-	req.Header.Set("Content-Type", mw.FormDataContentType())
+	req.ContentLength = int64(headBuf.Len()) + size + int64(len(tail))
+	req.Header.Set("Content-Type", contentType)
 	if e.accessToken != "" {
 		req.Header.Set("X-Access-Token", e.accessToken)
 	}
@@ -707,8 +909,8 @@ func (e *E2BExecutor) uploadBytes(ctx context.Context, sandboxPath string, data 
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
-		body, _ := io.ReadAll(resp.Body)
-		return fmt.Errorf("e2b upload HTTP %d: %s", resp.StatusCode, string(body))
+		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+		return fmt.Errorf("e2b upload HTTP %d: %s", resp.StatusCode, string(errBody))
 	}
 	return nil
 }
@@ -742,9 +944,11 @@ func (e *E2BExecutor) ExposePort(_ context.Context, port int) (string, error) {
 func (e *E2BExecutor) ProvisionDir(ctx context.Context, localDir, destDir string) error {
 	root := filepath.Clean(localDir)
 	skip := map[string]bool{"node_modules": true, ".git": true, ".output": true, "dist": true, ".next": true}
-	var buf bytes.Buffer
-	gz := gzip.NewWriter(&buf)
-	tw := tar.NewWriter(gz)
+	bundle, err := newFileTarBundle()
+	if err != nil {
+		return fmt.Errorf("create template bundle: %w", err)
+	}
+	defer bundle.remove()
 	walkErr := filepath.Walk(root, func(p string, fi os.FileInfo, err error) error {
 		if err != nil {
 			return err
@@ -768,38 +972,24 @@ func (e *E2BExecutor) ProvisionDir(ctx context.Context, localDir, destDir string
 		if !fi.IsDir() && !fi.Mode().IsRegular() {
 			return nil
 		}
-		hdr, herr := tar.FileInfoHeader(fi, "")
-		if herr != nil {
-			return herr
-		}
-		hdr.Name = filepath.ToSlash(rel)
-		if err := tw.WriteHeader(hdr); err != nil {
-			return err
-		}
-		if fi.Mode().IsRegular() {
-			f, oerr := os.Open(p)
-			if oerr != nil {
-				return oerr
+		if fi.IsDir() {
+			hdr, herr := tar.FileInfoHeader(fi, "")
+			if herr != nil {
+				return herr
 			}
-			_, cerr := io.Copy(tw, f)
-			f.Close()
-			if cerr != nil {
-				return cerr
-			}
+			hdr.Name = filepath.ToSlash(rel)
+			return bundle.tw.WriteHeader(hdr)
 		}
-		return nil
+		return bundle.addFile(filepath.ToSlash(rel), p, fi)
 	})
 	if walkErr != nil {
 		return walkErr
 	}
-	if err := tw.Close(); err != nil {
-		return err
-	}
-	if err := gz.Close(); err != nil {
+	if _, err := bundle.close(); err != nil {
 		return err
 	}
 	const tmp = "/tmp/fc-template.tar.gz"
-	if err := e.uploadBytes(ctx, tmp, buf.Bytes()); err != nil {
+	if err := e.uploadFile(ctx, tmp, bundle.path); err != nil {
 		return fmt.Errorf("upload template: %w", err)
 	}
 	cmd := fmt.Sprintf("mkdir -p %q && tar -C %q -xzf %s && rm -f %s", destDir, destDir, tmp, tmp)
@@ -809,79 +999,280 @@ func (e *E2BExecutor) ProvisionDir(ctx context.Context, localDir, destDir string
 	return nil
 }
 
-// SnapshotWorkspace tars /workspace and ships the bytes back as base64 over
-// stdout. This is the inverse of Hydrate's tar+base64 push — used by the
-// LifecyclePool to flush sandbox-side files back to the durable
-// workspace.Store after every successful exec, so files that the skill
-// wrote inside the sandbox (image-tool's /workspace/gen_xxx.webp etc.)
-// end up reachable from the host's UI / signed URL paths.
-//
-// Returns map of /workspace-relative path → contents. Skips silently
-// when /workspace is empty or doesn't exist.
-func (e *E2BExecutor) SnapshotWorkspace(ctx context.Context) (map[string][]byte, error) {
-	// `2>/dev/null` swallows the "tar: ./: directory not found" noise
-	// when /workspace doesn't exist yet; we still want to proceed with
-	// an empty result. base64 -w0 keeps output on a single line so
-	// envd's frame parser doesn't fight whitespace folding. Falls back
-	// to the empty tar if /workspace is missing entirely.
-	cmd := "if [ -d /workspace ]; then " +
-		"tar -czf - -C /workspace . 2>/dev/null | base64 -w0; " +
-		"fi"
-	out, err := e.execOnce(ctx, cmd, 60*time.Second)
-	if err != nil {
-		return nil, fmt.Errorf("snapshot workspace exec: %w (output: %s)", err, out)
+// e2bFindWorkspaceCmd lists regular files under /workspace as tab-delimited
+// "<size>\t<mtime>\t<relpath>" lines while pruning disposable cache/temp trees.
+const e2bFindWorkspaceCmd = `if [ -d /workspace ]; then find /workspace \( -type d \( -name node_modules -o -name __pycache__ -o -name .venv -o -name .next -o -name .cache -o -name '.video_segs-*' \) -prune \) -o \( -type f ! -name '._*' ! -name '.fc-health' -printf '%s\t%T@\t%P\n' \) 2>/dev/null; fi`
+
+func cleanWorkspaceRelPath(p string) (string, bool) {
+	norm := filepath.ToSlash(strings.TrimSpace(p))
+	for strings.HasPrefix(norm, "./") || strings.HasPrefix(norm, "/") {
+		norm = strings.TrimPrefix(norm, "./")
+		norm = strings.TrimPrefix(norm, "/")
 	}
-	out = strings.TrimSpace(out)
-	if out == "" {
+	if norm == "" || norm == "." {
+		return "", false
+	}
+	for _, seg := range strings.Split(norm, "/") {
+		if seg == ".." {
+			return "", false
+		}
+	}
+	cleaned := path.Clean(norm)
+	if cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, "../") || strings.HasPrefix(cleaned, "/") {
+		return "", false
+	}
+	return cleaned, true
+}
+
+func shouldSkipWorkspaceSyncPath(relPath string) bool {
+	parts := strings.Split(relPath, "/")
+	for i, seg := range parts {
+		isLast := i == len(parts)-1
+		if !isLast {
+			switch seg {
+			case "node_modules", "__pycache__", ".venv", ".next", ".cache":
+				return true
+			}
+			if strings.HasPrefix(seg, ".video_segs-") {
+				return true
+			}
+		} else {
+			if strings.HasPrefix(seg, "._") || seg == ".fc-health" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func parseWorkspaceFileListing(raw string) []e2bWorkspaceFile {
+	var out []e2bWorkspaceFile
+	for _, line := range strings.Split(raw, "\n") {
+		line = strings.TrimRight(line, "\r")
+		if line == "" {
+			continue
+		}
+		parts := strings.SplitN(line, "\t", 3)
+		if len(parts) != 3 {
+			continue
+		}
+		sz, err := strconv.ParseInt(parts[0], 10, 64)
+		if err != nil || sz < 0 {
+			continue
+		}
+		rel, ok := cleanWorkspaceRelPath(parts[2])
+		if !ok || shouldSkipWorkspaceSyncPath(rel) {
+			continue
+		}
+		out = append(out, e2bWorkspaceFile{
+			relPath: rel,
+			size:    sz,
+			mtime:   parts[1],
+		})
+	}
+	return out
+}
+
+func (e *E2BExecutor) listWorkspaceFiles(ctx context.Context) ([]e2bWorkspaceFile, error) {
+	out, err := e.execOnce(ctx, e2bFindWorkspaceCmd, 60*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	return parseWorkspaceFileListing(out), nil
+}
+
+func (e *E2BExecutor) seedSyncedFiles(ctx context.Context) {
+	entries, err := e.listWorkspaceFiles(ctx)
+	if err != nil {
+		slog.Warn("e2b hydrate: failed to record workspace sync baseline", "sandboxID", e.sandboxID, "error", err)
+		return
+	}
+	baseline := make(map[string]syncedFileMeta, len(entries))
+	for _, ent := range entries {
+		baseline[ent.relPath] = syncedFileMeta{size: ent.size, mtime: ent.mtime}
+	}
+	e.syncMu.Lock()
+	e.syncedFiles = baseline
+	e.syncMu.Unlock()
+}
+
+// streamFilesFromSandbox packs only the requested files into a temp tar.gz
+// inside the sandbox and streams it back over envd's GET /files endpoint —
+// bypassing stdout base64 encoding and never buffering the archive in memory.
+func (e *E2BExecutor) streamFilesFromSandbox(
+	ctx context.Context,
+	files []e2bWorkspaceFile,
+	visit func(relPath string, size int64, r io.Reader) error,
+) (map[string]syncedFileMeta, error) {
+	if len(files) == 0 {
 		return nil, nil
 	}
-	gz, err := base64.StdEncoding.DecodeString(out)
-	if err != nil {
-		return nil, fmt.Errorf("snapshot workspace decode: %w", err)
+
+	var listBuf bytes.Buffer
+	metaByPath := make(map[string]syncedFileMeta, len(files))
+	for _, f := range files {
+		listBuf.WriteString("./")
+		listBuf.WriteString(f.relPath)
+		listBuf.WriteByte(0)
+		metaByPath[f.relPath] = syncedFileMeta{size: f.size, mtime: f.mtime}
 	}
-	gr, err := gzip.NewReader(bytes.NewReader(gz))
+
+	const remoteList = "/tmp/fc-sync.list"
+	const remoteTar = "/tmp/fc-sync.tar.gz"
+	if err := e.uploadBytes(ctx, remoteList, listBuf.Bytes()); err != nil {
+		return nil, fmt.Errorf("sync upload file list: %w", err)
+	}
+	defer func() {
+		cleanCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		_, _ = e.execOnce(cleanCtx, "rm -f "+remoteTar+" "+remoteList, 15*time.Second)
+	}()
+
+	// GNU tar exits 1 on non-fatal warnings (e.g. a temp file vanished
+	// between find and tar when --ignore-failed-read is set) while still
+	// writing a valid archive; exit 2+ is a real failure.
+	tarCmd := fmt.Sprintf("GZIP=-1 tar --ignore-failed-read -czf %s -C /workspace --null -T %s; rc=$?; [ $rc -eq 0 ] || [ $rc -eq 1 ]", remoteTar, remoteList)
+	if out, err := e.execOnce(ctx, tarCmd, 3*time.Minute); err != nil {
+		return nil, fmt.Errorf("sync tar workspace: %w (output: %s)", err, out)
+	}
+
+	dlCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+	defer cancel()
+	reqURL := fmt.Sprintf("%s/files?path=%s&username=user", e.envdURL(), url.QueryEscape(remoteTar))
+	req, err := http.NewRequestWithContext(dlCtx, "GET", reqURL, nil)
 	if err != nil {
-		return nil, fmt.Errorf("snapshot workspace gunzip: %w", err)
+		return nil, err
+	}
+	if e.accessToken != "" {
+		req.Header.Set("X-Access-Token", e.accessToken)
+	}
+
+	resp, err := e.client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("sync download tar: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+		return nil, fmt.Errorf("sync download tar HTTP %d: %s", resp.StatusCode, string(errBody))
+	}
+
+	gr, err := gzip.NewReader(resp.Body)
+	if err != nil {
+		return nil, fmt.Errorf("sync gunzip: %w", err)
 	}
 	defer gr.Close()
+
 	tr := tar.NewReader(gr)
-	out2 := make(map[string][]byte)
+	synced := make(map[string]syncedFileMeta, len(files))
 	for {
 		hdr, err := tr.Next()
 		if err == io.EOF {
 			break
 		}
 		if err != nil {
-			return out2, fmt.Errorf("snapshot workspace tar read: %w", err)
+			return synced, fmt.Errorf("sync tar read: %w", err)
 		}
 		if hdr.Typeflag != tar.TypeReg {
 			continue
 		}
-		// Tar names start with "./" because we tarred `.` from inside
-		// /workspace; strip it so callers see the same agent-relative
-		// path layout the workspace.Store uses.
-		name := strings.TrimPrefix(hdr.Name, "./")
-		name = strings.TrimPrefix(name, "/")
-		if name == "" {
+		name, ok := cleanWorkspaceRelPath(hdr.Name)
+		if !ok || shouldSkipWorkspaceSyncPath(name) {
 			continue
 		}
-		// Skip macOS resource forks (`._foo`) in case anyone ever runs
-		// this against a BSD-tar template — Linux/E2B's GNU tar
-		// doesn't emit these, but they'd otherwise pollute the store.
-		base := name
-		if i := strings.LastIndex(base, "/"); i >= 0 {
-			base = base[i+1:]
-		}
-		if strings.HasPrefix(base, "._") {
+		if err := visit(name, hdr.Size, tr); err != nil {
 			continue
 		}
-		data, err := io.ReadAll(tr)
-		if err != nil {
-			return out2, fmt.Errorf("snapshot workspace read entry %s: %w", name, err)
+		if meta, ok := metaByPath[name]; ok {
+			synced[name] = meta
+		} else {
+			synced[name] = syncedFileMeta{size: hdr.Size}
 		}
-		out2[name] = data
 	}
-	return out2, nil
+	return synced, nil
+}
+
+// StreamWorkspace implements WorkspaceStreamer with incremental diffing and
+// constant-memory tar streaming over envd's /files API. Unchanged files
+// (matching size + mtime since hydrate or the previous sync) are never
+// archived or transferred, and changed files stream straight into visit()
+// without buffering the workspace in memory.
+func (e *E2BExecutor) StreamWorkspace(
+	ctx context.Context,
+	skip func(relPath string, size int64) bool,
+	visit func(relPath string, size int64, r io.Reader) error,
+) error {
+	e.syncMu.Lock()
+	defer e.syncMu.Unlock()
+
+	entries, err := e.listWorkspaceFiles(ctx)
+	if err != nil {
+		return fmt.Errorf("list workspace files: %w", err)
+	}
+	if len(entries) == 0 {
+		e.syncedFiles = make(map[string]syncedFileMeta)
+		return nil
+	}
+
+	if e.syncedFiles == nil {
+		e.syncedFiles = make(map[string]syncedFileMeta, len(entries))
+	}
+
+	present := make(map[string]struct{}, len(entries))
+	var toSync []e2bWorkspaceFile
+	for _, ent := range entries {
+		present[ent.relPath] = struct{}{}
+		prev, hasPrev := e.syncedFiles[ent.relPath]
+		if hasPrev && prev.size == ent.size && prev.mtime == ent.mtime {
+			continue
+		}
+		if !hasPrev && skip != nil && skip(ent.relPath, ent.size) {
+			e.syncedFiles[ent.relPath] = syncedFileMeta{size: ent.size, mtime: ent.mtime}
+			continue
+		}
+		toSync = append(toSync, ent)
+	}
+	for p := range e.syncedFiles {
+		if _, ok := present[p]; !ok {
+			delete(e.syncedFiles, p)
+		}
+	}
+	if len(toSync) == 0 {
+		return nil
+	}
+
+	synced, err := e.streamFilesFromSandbox(ctx, toSync, visit)
+	for p, meta := range synced {
+		e.syncedFiles[p] = meta
+	}
+	return err
+}
+
+// SnapshotWorkspace implements WorkspaceSnapshotter for callers that ask for
+// an in-memory map of /workspace. LifecyclePool prefers StreamWorkspace so
+// post-exec sync never hits this path on E2B, but keeping it backed by
+// streamFilesFromSandbox still eliminates base64-over-stdout amplification.
+func (e *E2BExecutor) SnapshotWorkspace(ctx context.Context) (map[string][]byte, error) {
+	e.syncMu.Lock()
+	defer e.syncMu.Unlock()
+
+	entries, err := e.listWorkspaceFiles(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("snapshot workspace list: %w", err)
+	}
+	if len(entries) == 0 {
+		return nil, nil
+	}
+	out := make(map[string][]byte, len(entries))
+	_, err = e.streamFilesFromSandbox(ctx, entries, func(relPath string, _ int64, r io.Reader) error {
+		data, rerr := io.ReadAll(r)
+		if rerr != nil {
+			return rerr
+		}
+		out[relPath] = data
+		return nil
+	})
+	return out, err
 }
 
 // verifyWorkspaceWritable runs a one-shot probe against /workspace as
@@ -1060,5 +1451,6 @@ var (
 	_ Executor             = (*E2BExecutor)(nil)
 	_ ExecutorPool         = (*E2BExecutorPool)(nil)
 	_ WorkspaceSnapshotter = (*E2BExecutor)(nil)
+	_ WorkspaceStreamer    = (*E2BExecutor)(nil)
 	_ RemoteWorkspace      = (*E2BExecutor)(nil)
 )

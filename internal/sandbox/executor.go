@@ -2,6 +2,7 @@ package sandbox
 
 import (
 	"context"
+	"io"
 	"time"
 )
 
@@ -77,6 +78,25 @@ type LivenessReporter interface {
 // callers should type-assert and skip gracefully when absent.
 type WorkspaceSnapshotter interface {
 	SnapshotWorkspace(ctx context.Context) (map[string][]byte, error)
+}
+
+// WorkspaceStreamer is a streaming, constant-memory alternative to
+// WorkspaceSnapshotter. Instead of buffering every file under /workspace
+// into a single in-memory map[string][]byte (which can OOM small hosts
+// when a sandbox holds large rendered frames or media), implementers
+// stream each changed file directly to visit(relPath, size, r) one at a
+// time.
+//
+// `skip` is an optional predicate (may be nil): when skip(relPath, size)
+// returns true for a file that has not changed inside the current sandbox
+// since last sync, the implementer skips transferring its bytes.
+// LifecyclePool prefers WorkspaceStreamer over WorkspaceSnapshotter.
+type WorkspaceStreamer interface {
+	StreamWorkspace(
+		ctx context.Context,
+		skip func(relPath string, size int64) bool,
+		visit func(relPath string, size int64, r io.Reader) error,
+	) error
 }
 
 // RemoteWorkspace marks executors whose /workspace is NOT shared with the

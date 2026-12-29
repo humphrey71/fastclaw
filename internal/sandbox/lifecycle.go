@@ -203,6 +203,10 @@ func (p *LifecyclePool) syncSnapshot(ctx context.Context, sc sandboxScope, ex Ex
 	if p.workspace == nil {
 		return
 	}
+	if streamer, ok := ex.(WorkspaceStreamer); ok {
+		p.syncStream(ctx, sc, streamer, cause)
+		return
+	}
 	snapper, ok := ex.(WorkspaceSnapshotter)
 	if !ok {
 		return
@@ -229,6 +233,45 @@ func (p *LifecyclePool) syncSnapshot(ctx context.Context, sc sandboxScope, ex Ex
 	}
 	if written > 0 {
 		slog.Info("sandbox synced to workspace store", "agent", sc.agentID, "session", sc.sessionID, "cause", cause, "files", written)
+	}
+}
+
+// syncStream is the streaming, low-memory counterpart to syncSnapshot. It
+// lists the durable workspace once (one batch call instead of N per-file
+// Stat round-trips, which also keeps S3/R2 fast) and hands each changed
+// file's reader directly to workspace.Put without holding the whole
+// workspace in memory.
+func (p *LifecyclePool) syncStream(ctx context.Context, sc sandboxScope, streamer WorkspaceStreamer, cause string) {
+	var existing map[string]int64
+	if objs, err := p.workspace.List(ctx, sc.agentID, sc.projectID, sc.sessionID); err == nil {
+		existing = make(map[string]int64, len(objs))
+		for _, obj := range objs {
+			existing[strings.TrimPrefix(obj.Path, "/")] = obj.Size
+		}
+	}
+	var skip func(relPath string, size int64) bool
+	if existing != nil {
+		skip = func(relPath string, size int64) bool {
+			sz, ok := existing[relPath]
+			return ok && sz == size
+		}
+	}
+	written := 0
+	var totalBytes int64
+	err := streamer.StreamWorkspace(ctx, skip, func(relPath string, size int64, r io.Reader) error {
+		if putErr := p.workspace.Put(ctx, sc.agentID, sc.projectID, sc.sessionID, relPath, r, size, ""); putErr != nil {
+			slog.Warn("sandbox sync: put failed", "agent", sc.agentID, "session", sc.sessionID, "cause", cause, "path", relPath, "error", putErr)
+			return putErr
+		}
+		written++
+		totalBytes += size
+		return nil
+	})
+	if err != nil {
+		slog.Warn("sandbox sync: stream failed", "agent", sc.agentID, "session", sc.sessionID, "cause", cause, "written", written, "error", err)
+	}
+	if written > 0 {
+		slog.Info("sandbox synced to workspace store", "agent", sc.agentID, "session", sc.sessionID, "cause", cause, "files", written, "bytes", totalBytes)
 	}
 }
 
